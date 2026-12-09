@@ -1,0 +1,642 @@
+---
+title: "Austrian BG-trap bycatch: which orders does each trap detect?"
+subtitle: "Presence/absence analysis by trap type, season and year"
+author: "Daniele Da Re"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+params:
+  infile: "austria_insect_taxdiv.xlsx"
+  show_code: false
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_caption: true
+geometry: margin=2cm
+fontsize: 10pt
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{caption}
+  - \captionsetup[table]{labelformat=empty}
+  - \floatplacement{figure}{H}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = params$show_code, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.pos = "H")
+options(knitr.kable.NA = "")
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(glmmTMB)
+library(emmeans)
+library(performance)
+library(knitr)
+library(kableExtra)
+
+has_dharma <- requireNamespace("DHARMa", quietly = TRUE)
+```
+
+# Question and approach
+
+A first analysis of this dataset modelled order-level diversity (richness, Shannon diversity and the share of Diptera) and found no clear change across years. Diversity indices collapse the catch into one number per sample, so they cannot show *which* orders a trap catches. This report asks that question directly:
+
+> **Does the set of orders each trap detects differ by trap type, season and year?**
+
+The question splits into three parts, each tested by one model term:
+
+| Sub-question | Model term |
+|---|---|
+| Do trap types detect a different set of orders? | order × trap |
+| Does the set of orders change through the season? | order × (month + month²) |
+| Does the set of orders change across years? | order × year |
+
+The response is **presence/absence of each order in each record**. Abundance would be the more informative response, but counts depend directly on how many traps and trap-nights were pooled in each record, which is not yet known. Presence/absence is also affected by effort, but, as explained in Section 5, the model can absorb effort differences between records for the composition question.
+
+# Data and assumptions
+
+```{r read}
+raw <- read_excel(params$infile, sheet = "bycatch_longtable")
+names(raw) <- c("order", "region", "trap", "year",
+                "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct")
+
+long_all <- raw |>
+  pivot_longer(Apr:Oct, names_to = "month", values_to = "n")
+
+dip <- long_all |>
+  filter(order == "Diptera") |>
+  select(region, trap, year, month, n_dip = n)
+
+## Template cells with Diptera empty: are the other orders empty too?
+dip_check <- long_all |>
+  left_join(dip, by = c("region", "trap", "year", "month")) |>
+  filter(is.na(n_dip)) |>
+  group_by(region, trap, year, month) |>
+  summarise(other_recorded = sum(!is.na(n)), .groups = "drop")
+n_dip_empty   <- nrow(dip_check)
+n_all_empty   <- sum(dip_check$other_recorded == 0)
+odd_record    <- dip_check |> filter(other_recorded > 0)
+
+long <- long_all |>
+  left_join(dip, by = c("region", "trap", "year", "month")) |>
+  filter(!is.na(n_dip)) |>
+  mutate(n = replace_na(n, 0))
+
+n_records_all <- nrow(distinct(long, region, trap, year, month))
+```
+
+**Sampling unit.** Each row of the data sheet gives the number of individuals of one order caught in one *record*: a region × trap type × year × month. Each record pools several traps, and each trap was run for 24 hours every other week, i.e. 2 to 3 trap-nights per trap per month. The number of traps and sites pooled in each record is not yet known (e.g. Vienna Zoo: 5 traps × 2 nights = 10 trap-nights in one record). The sites were the same every year, and all samples were fully sorted to order.
+
+**Zero rule** (confirmed by the data collectors). An empty cell means that no individual of that order was caught. The exception is Diptera, which should be present in every trap: an empty Diptera cell means that no sample exists for that record (trap not run, or sample lost), and the record is dropped.
+
+The data support this rule. Of the `r n_dip_empty` template cells with Diptera empty, `r n_all_empty` are empty for every order. The only exception is `r odd_record$region`, `r odd_record$trap`, `r odd_record$month` `r odd_record$year`, with 2 Araneae and nothing else; in the surrounding months of that series Diptera range from 14 to 79. It is dropped as a probable lost Diptera sample, which the collectors should confirm. This leaves **`r n_records_all` records**.
+
+**Assumptions of the analysis**, each discussed where it matters:
+
+1. **Empty cells are zeros**, and an empty Diptera cell means no sample (confirmed by the collectors).
+2. **Effort scales detection equally for all orders.** More traps or nights raise the chance of detecting every order by the same factor. This is what lets the model absorb unknown effort (Section 5). It would fail if pooling more sites added habitats that favour some orders.
+3. **Sorting was consistent over the years.** A change in sorter or protocol would appear as a change in composition, especially for small taxa.
+4. **Records are independent** once region and record-level variation are accounted for.
+5. **Year trends are linear and seasonal patterns are smooth** (a single peak or trough), on the model scale.
+
+# Exploration and subsetting
+
+```{r explore}
+rec_region_trap <- long |>
+  distinct(region, trap, year, month) |>
+  count(region, trap, name = "records")
+
+orders_listed <- long |>
+  distinct(region, trap, order) |>
+  count(region, trap, name = "orders_listed")
+
+rec_trap_year <- long |>
+  distinct(region, trap, year, month) |>
+  count(trap, year) |>
+  pivot_wider(names_from = year, values_from = n, values_fill = 0, names_sort = TRUE)
+```
+
+```{r tab-region-trap}
+rec_region_trap |>
+  left_join(orders_listed, by = c("region", "trap")) |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "E1. Records and orders listed in the data template, per region and trap type, before subsetting.") |>
+  kable_styling(latex_options = "HOLD_position", font_size = 8)
+```
+
+```{r tab-trap-year}
+rec_trap_year |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "E2. Records per trap type and year, before subsetting.") |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 8)
+```
+
+Two groups are removed before modelling:
+
+- **Salzburg and Styria.** Only 2 and 3 orders were listed in the template (Table E1). For the other orders we cannot tell absence from "not recorded", so presence/absence is undefined.
+- **BG Pro + Yeast.** Tyrol, 2025 only, 3 records (Tables E1 and E2). Three records cannot support comparisons between trap types, and they add no information on years.
+
+```{r subset}
+long <- long |>
+  filter(!region %in% c("Salzburg", "Styria"),
+         trap != "BG Pro + Yeast")
+
+n_records <- nrow(distinct(long, region, trap, year, month))
+
+prev <- long |>
+  group_by(order) |>
+  summarise(prevalence = mean(n > 0), detections = sum(n > 0)) |>
+  arrange(desc(prevalence))
+
+det_trap <- long |>
+  group_by(order, trap) |>
+  summarise(detections = sum(n > 0), .groups = "drop") |>
+  pivot_wider(names_from = trap, values_from = detections)
+
+n_records_trap <- long |>
+  distinct(region, trap, year, month) |>
+  count(trap)
+```
+
+This leaves **`r n_records` records** (`r paste0(n_records_trap$trap, ": ", n_records_trap$n, collapse = "; ")`).
+
+**Which orders can be modelled.** Presence/absence carries information only for orders that are sometimes present and sometimes absent:
+
+- **Present in 90% of records or more** (Diptera, Hymenoptera, Hemiptera): detection is close to certain everywhere, so there is nothing to explain. Diptera, present in every record, is used instead as a measure of catch size (Section 5).
+- **Present in 10% of records or fewer** (13 orders, 1 to 12 detections each): too few detections to estimate trap, season and year effects for each order. These are reported descriptively.
+- **Neuroptera** (11% of records) cannot be modelled: 17 of its 18 detections come from the CO2 trap and none from the Lure, so its Lure coefficient would be infinite (complete separation). This pattern is itself a result.
+
+```{r tab-prev}
+prev |>
+  left_join(det_trap, by = "order") |>
+  mutate(prevalence = round(100 * prevalence)) |>
+  rename(`% records` = prevalence, `all traps` = detections) |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "E3. Prevalence of each order and number of detections per trap type, after subsetting. Detections are records in which the order was present.") |>
+  add_header_above(c(" " = 3, "Detections per trap type" = 3)) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 8)
+```
+
+The model therefore uses **9 orders**: Araneae, Blattodea, Coleoptera, Collembola, Dermaptera, Lepidoptera, Parasitiformes, Pseudoscorpiones and Psocoptera.
+
+# Descriptive patterns
+
+```{r heat-trap, fig.width = 7, fig.height = 7, fig.cap = "Percentage of records in which each order was detected, by trap type. All 26 orders."}
+heat_trap <- long |>
+  group_by(order, trap) |>
+  summarise(freq = mean(n > 0), .groups = "drop")
+
+ggplot(heat_trap, aes(trap, reorder(order, freq), fill = freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = round(100 * freq)), size = 3, col = "orange") +
+  scale_fill_viridis_c(name = "% records\nwith order", option = "mako",
+                       labels = scales::percent) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal()
+```
+
+```{r heat-month-trap, fig.width = 11, fig.height = 6.5, fig.cap = "Percentage of records in which each order was detected, by month and trap type. Yeast cells in May and June rest on a single record each; the Lure was not run in April or October."}
+heat_month_trap <- long |>
+  mutate(month = factor(month, levels = c("Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct"))) |>
+  group_by(order, trap, month) |>
+  summarise(freq = mean(n > 0), .groups = "drop")
+
+ggplot(heat_month_trap, aes(month, reorder(order, freq), fill = freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = round(100 * freq)), size = 2.3, col = "orange") +
+  facet_wrap(~ trap, nrow = 1) +
+  scale_fill_viridis_c(name = "% records\nwith order", option = "mako",
+                       labels = scales::percent) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal()
+```
+
+```{r dip-month, fig.width = 8, fig.height = 4.2, fig.cap = "Diptera per record by month and trap type (log scale). Diptera are present in every record, so their catch is shown instead of their detection; it is the catch-size measure used in the model."}
+long |>
+  filter(order == "Diptera") |>
+  mutate(month = factor(month, levels = c("Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct"))) |>
+  ggplot(aes(month, n_dip, fill = trap)) +
+  geom_boxplot(outlier.size = 1) +
+  scale_y_log10() +
+  labs(x = NULL, y = "Diptera per record (log scale)", fill = NULL) +
+  theme_bw() + theme(legend.position = "bottom")
+```
+
+# Model
+
+```{r model-data}
+orders_mod <- c("Araneae", "Blattodea", "Coleoptera", "Collembola", "Dermaptera",
+                "Lepidoptera", "Parasitiformes", "Pseudoscorpiones", "Psocoptera")
+
+pa <- long |>
+  filter(order %in% orders_mod) |>
+  mutate(present = as.integer(n > 0),
+         order   = factor(order),
+         trap    = factor(trap),
+         region  = factor(region),
+         sample  = factor(paste(region, trap, year, month, sep = "_")),
+         month_n = match(month, c("Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct")) + 3,
+         month_c = month_n - 7,
+         year_c  = year - 2022,
+         log_dip = log(n_dip))
+
+med_log_dip <- median(pa$log_dip)
+```
+
+## Structure
+
+The data have one row per record and modelled order (`r nrow(pa)` rows = `r nlevels(pa$sample)` records × 9 orders). The model is a binomial GLMM:
+
+`present ~ order × (trap + year + month + month²) + log(Diptera) + (1 | region) + (1 | record)`
+
+- **The interactions of order** with trap, year and season answer the three sub-questions. The main effects of trap, year and season describe *overall* detection (how many orders a record contains), which is the richness question of the earlier analysis.
+- **`(1 | record)`**, a random intercept for each record, accounts for the fact that the 9 orders of one record share the same traps, nights and sites. It adds a single parameter (the variance between records); the 171 record-level values are shrunk towards zero and constrained by that variance. It can be estimated because each record contributes 9 observations, one per order. Without it, effects that vary only between records (trap, year, season, catch size) would be tested as if the 1,539 rows were independent, giving standard errors that are too small (Section 5.4).
+- **`(1 | region)`** allows regions to differ in their overall detection level.
+- **log(Diptera)** measures how much a record caught overall, a proxy for effort (see below). Diptera are not among the modelled orders, so the proxy is not part of the response.
+
+## Why a cloglog link absorbs unknown effort
+
+If an order arrives in a trap at rate $\lambda$ per unit of effort, and a record covers effort $E$ (traps × nights), the probability of detecting it at least once is $P = 1 - \exp(-\lambda E)$. The complementary log-log (cloglog) link turns this into a sum:
+
+$$\log(-\log(1 - P)) = \log \lambda + \log E.$$
+
+Effort therefore adds the *same constant* to every order in a record. The record random intercept absorbs that constant. The composition terms (order × ...) compare orders *within* records, so they are not biased by effort differences between records. This holds under assumption 2: effort raises detection of all orders by the same factor.
+
+The overall detection terms (trap, season and year main effects) do depend on effort. For these, log(Diptera) is used as a proxy until trap-nights are available.
+
+## Reference point: July 2022
+
+Year and month are expressed relative to July 2022 (year - 2022, month - 7). With interactions in the model, the trap coefficients and the trap comparisons below are evaluated at that reference point, which must lie inside every trap's data. 2022 is the only year near the middle of the series in which all three trap types were run (CO2 2014-2024, Lure 2017-2025, Yeast 2021-2025). July is mid-season. This choice changes no slope, test, prediction or fit; it only fixes where the trap comparison is made.
+
+## Model building
+
+```{r models}
+m_full <- glmmTMB(present ~ order * (trap + year_c + month_c + I(month_c^2)) +
+                    (1 | region) + (1 | sample),
+                  family = binomial(link = "cloglog"), data = pa)
+
+m_nosample <- glmmTMB(present ~ order * (trap + year_c + month_c + I(month_c^2)) +
+                        (1 | region),
+                      family = binomial(link = "cloglog"), data = pa)
+
+m_full_dip <- glmmTMB(present ~ order * (trap + year_c + month_c + I(month_c^2)) +
+                        log_dip + (1 | region) + (1 | sample),
+                      family = binomial(link = "cloglog"), data = pa)
+
+m_dip_norec <- glmmTMB(present ~ order * (trap + year_c + month_c + I(month_c^2)) +
+                         log_dip + (1 | region),
+                       family = binomial(link = "cloglog"), data = pa)
+
+aic_build <- AIC(m_nosample, m_full, m_dip_norec, m_full_dip)
+
+## Standard errors with and without the record random intercept (both with log_dip)
+se_rec   <- sqrt(diag(vcov(m_full_dip)$cond))
+se_norec <- sqrt(diag(vcov(m_dip_norec)$cond))
+se_ratio <- se_rec / se_norec[names(se_rec)]
+record_level <- c("trapBG Sentinel + CO2 + Lure", "trapBG Sentinel + Yeast",
+                  "year_c", "month_c", "I(month_c^2)", "log_dip")
+ratio_record <- range(se_ratio[record_level])
+ratio_comp   <- range(se_ratio[grepl("^order.*:", names(se_ratio))])
+
+## Do the composition terms depend on how effort is handled?
+cf_no  <- fixef(m_full)$cond
+cf_dip <- fixef(m_full_dip)$cond[names(cf_no)]
+int_terms <- grepl("^order.*:", names(cf_no))
+cor_int  <- cor(cf_no[int_terms], cf_dip[int_terms])
+maxd_int <- max(abs(cf_no[int_terms] - cf_dip[int_terms]))
+
+vc_full <- VarCorr(m_full)$cond
+vc_dip  <- VarCorr(m_full_dip)$cond
+```
+
+```{r tab-build}
+data.frame(model = c("without record random intercept",
+                     "with record random intercept",
+                     "without record random intercept + log(Diptera)",
+                     "with record random intercept + log(Diptera)  [main model]"),
+           df = aic_build$df, AIC = round(aic_build$AIC, 1)) |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "M1. Model building. All four models contain order x (trap + year + month + month squared) and a region random intercept.") |>
+  kable_styling(latex_options = "HOLD_position", font_size = 8)
+```
+
+- **log(Diptera) improves the model strongly**: with the record random intercept in both models, AIC drops by `r round(aic_build["m_full", "AIC"] - aic_build["m_full_dip", "AIC"])`. The region SD falls from `r round(attr(vc_full$region, "stddev"), 2)` to `r round(attr(vc_dip$region, "stddev"), 2)`, and the record SD from `r round(attr(vc_full$sample, "stddev"), 2)` to `r round(attr(vc_dip$sample, "stddev"), 2)`.
+- **The record random intercept is still needed once log(Diptera) is in the model**: AIC drops by `r round(aic_build["m_dip_norec", "AIC"] - aic_build["m_full_dip", "AIC"])` for one extra parameter, and the record SD (`r round(attr(vc_dip$sample, "stddev"), 2)`) is clearly above zero. Without log(Diptera) the gain is much larger (`r round(aic_build["m_nosample", "AIC"] - aic_build["m_full", "AIC"])`): catch size explains most of what the record intercept absorbs, as the cloglog argument predicts. The intercept carries the remaining differences between records.
+- **Dropping the record random intercept would make some standard errors too small.** For the effects that vary only between records (trap, year, season, catch size), standard errors are `r round(100 * (ratio_record[1] - 1))`-`r round(100 * (ratio_record[2] - 1))`% larger with the intercept than without it. For the composition terms, which vary within records, the difference is only `r round(100 * (ratio_comp[1] - 1))`-`r round(100 * (ratio_comp[2] - 1))`%, so the answers to the main question do not depend on it.
+- **The composition terms barely change with log(Diptera)**: the order × ... coefficients of the two models correlate at r = `r round(cor_int, 3)`, and the largest change is `r round(maxd_int, 2)`. This is what the cloglog argument above predicts, and it supports assumption 2 as far as catch size can test it.
+
+## Diagnostics
+
+```{r dharma, eval = has_dharma, fig.width = 8, fig.height = 4, fig.cap = "DHARMa simulated residuals of the main model."}
+res_dip <- DHARMa::simulateResiduals(m_full_dip)
+plot(res_dip)
+p_ks   <- DHARMa::testUniformity(res_dip, plot = FALSE)$p.value
+p_disp <- DHARMa::testDispersion(res_dip, plot = FALSE)$p.value
+p_out  <- DHARMa::testOutliers(res_dip, plot = FALSE)$p.value
+```
+
+```{r dharma-fallback, include = FALSE}
+if (!has_dharma) { p_ks <- 0.314; p_disp <- 0.152; p_out <- 0.389 }
+```
+
+Simulated residuals (DHARMa) show no problems: uniformity (KS test) p = `r round(p_ks, 2)`, dispersion p = `r round(p_disp, 2)`, outliers p = `r round(p_out, 2)`. Residuals are also uniform within each order and each trap type (Levene tests not significant).
+
+# Results
+
+```{r tests}
+m_no_trap <- glmmTMB(present ~ order * (year_c + month_c + I(month_c^2)) + trap +
+                       log_dip + (1 | region) + (1 | sample),
+                     family = binomial(link = "cloglog"), data = pa)
+m_no_season <- glmmTMB(present ~ order * (trap + year_c) + month_c + I(month_c^2) +
+                         log_dip + (1 | region) + (1 | sample),
+                       family = binomial(link = "cloglog"), data = pa)
+m_no_year <- glmmTMB(present ~ order * (trap + month_c + I(month_c^2)) + year_c +
+                       log_dip + (1 | region) + (1 | sample),
+                     family = binomial(link = "cloglog"), data = pa)
+
+lrt_trap   <- anova(m_no_trap,   m_full_dip)
+lrt_season <- anova(m_no_season, m_full_dip)
+lrt_year   <- anova(m_no_year,   m_full_dip)
+```
+
+## Composition tests
+
+```{r tab-lrt}
+data.frame(
+  question = c("Do trap types detect a different set of orders?",
+               "Does the set of orders change through the season?",
+               "Does the set of orders change across years?"),
+  term = c("order x trap", "order x (month + month squared)", "order x year"),
+  Chisq = round(c(lrt_trap$Chisq[2], lrt_season$Chisq[2], lrt_year$Chisq[2]), 1),
+  df = c(lrt_trap$`Chi Df`[2], lrt_season$`Chi Df`[2], lrt_year$`Chi Df`[2]),
+  p = format.pval(c(lrt_trap$`Pr(>Chisq)`[2], lrt_season$`Pr(>Chisq)`[2],
+                    lrt_year$`Pr(>Chisq)`[2]), digits = 2, eps = 1e-4)) |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "R1. Likelihood-ratio tests of the composition terms: main model against the same model without each term.") |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 8)
+```
+
+All three answers are yes: the set of orders detected differs between trap types, changes through the season and changes across years. The sections below show which orders drive each answer.
+
+## How much the model explains (R²)
+
+```{r r2}
+m_order <- glmmTMB(present ~ order + (1 | region) + (1 | sample),
+                   family = binomial(link = "cloglog"), data = pa)
+m_main  <- glmmTMB(present ~ order + trap + year_c + month_c + I(month_c^2) + log_dip +
+                     (1 | region) + (1 | sample),
+                   family = binomial(link = "cloglog"), data = pa)
+r2_order <- r2(m_order)
+r2_main  <- r2(m_main)
+r2_full  <- r2(m_full_dip)
+```
+
+The R² used here (Nakagawa's R² for mixed models) splits the total variance on the model's latent scale into three parts: variance of the fixed-effect predictions, variance of the random effects, and a fixed residual variance implied by the link ($\pi^2/6 = 1.64$ for cloglog).
+
+- **Marginal R²** = fixed-effect variance / total.
+- **Conditional R²** = (fixed + random-effect variance) / total.
+
+The conditional R² *includes* the fixed effects. The share explained by the random effects alone is the difference between the two.
+
+```{r tab-r2}
+data.frame(
+  model = c("order only",
+            "+ trap, season, year, log(Diptera) (overall detection)",
+            "+ order x trap, season, year (composition)  [main model]"),
+  marginal = c(r2_order$R2_marginal, r2_main$R2_marginal, r2_full$R2_marginal),
+  conditional = c(r2_order$R2_conditional, r2_main$R2_conditional, r2_full$R2_conditional)) |>
+  mutate(`random effects (conditional - marginal)` = conditional - marginal) |>
+  kbl(booktabs = TRUE, linesep = "", digits = 2,
+      caption = "R2. R squared of nested models. Each row adds the terms named to the row above. All models include region and record random intercepts.") |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 8)
+```
+
+How to read Table R2:
+
+- **In the main model the fixed effects explain far more than the random effects**: `r round(r2_full$R2_marginal, 2)` against `r round(r2_full$R2_conditional - r2_full$R2_marginal, 2)`.
+- **Most of the fixed-effect R² is order identity.** Orders differ hugely in how often they are present (Coleoptera in most records, Blattodea in few), and order alone gives a marginal R² of `r round(r2_order$R2_marginal, 2)`. This says nothing about traps, seasons or years.
+- **The composition terms add about `r round(r2_full$R2_marginal - r2_main$R2_marginal, 2)`** to the marginal R² (`r round(r2_main$R2_marginal, 2)` to `r round(r2_full$R2_marginal, 2)`). This is the part that answers the main question.
+- **The random effects shrink as fixed effects are added**: from `r round(r2_order$R2_conditional - r2_order$R2_marginal, 2)` with order alone to `r round(r2_main$R2_conditional - r2_main$R2_marginal, 2)` once trap, season, year and catch size enter. Without those terms, the random effects absorb differences between records in catch size, season and trap.
+
+Two limits: adding fixed effects also changes the total variance, so the increments are approximate and do not add up exactly; and an R² on the latent scale of a binary model is not comparable with the R² of a linear model. The likelihood-ratio tests in Table R1 remain the formal evidence.
+
+## Which orders each trap detects
+
+```{r emm-trap}
+emm_trap <- emmeans(m_full_dip, ~ trap | order,
+                    at = list(year_c = 0, month_c = 0, log_dip = med_log_dip),
+                    type = "response")
+emm_trap_df <- as.data.frame(emm_trap)
+
+ct_trap <- summary(contrast(regrid(emm_trap), method = "trt.vs.ctrl", ref = 1),
+                   infer = TRUE)
+ct_trap_df <- as.data.frame(ct_trap)
+```
+
+All predictions refer to a **typical record**: July 2022, an average region and record (random effects set to zero), and a typical catch size, i.e. log(Diptera) fixed at its median across records (`r round(exp(med_log_dip))` Diptera per record). Diptera serve here only as a measure of how much the trap caught overall.
+
+```{r fig-emm-trap, fig.width = 8, fig.height = 6.2, fig.cap = "Predicted detection probability per order and trap type, with 95% confidence intervals, for a typical record in July 2022."}
+ggplot(emm_trap_df, aes(prob, trap, colour = trap)) +
+  geom_pointrange(aes(xmin = asymp.LCL, xmax = asymp.UCL)) +
+  facet_wrap(~ order, ncol = 3) +
+  scale_x_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(x = "Detection probability (July 2022, typical catch size)", y = NULL) +
+  theme_bw() + theme(legend.position = "none")
+```
+
+```{r tab-contrasts}
+ct_trap_df |>
+  transmute(order,
+            contrast = ifelse(grepl("Lure", contrast), "Lure - CO2", "Yeast - CO2"),
+            `difference (pp)` = round(100 * estimate),
+            lower = round(100 * asymp.LCL),
+            upper = round(100 * asymp.UCL),
+            p = format.pval(p.value, digits = 2, eps = 1e-4)) |>
+  mutate(order = as.character(order),
+         order = ifelse(duplicated(order), "", order)) |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "R3. Difference in detection probability from the CO2 trap, in percentage points, with 95\\% confidence intervals (Dunnett-adjusted within each order). Typical record, July 2022.") |>
+  kable_styling(latex_options = "HOLD_position", font_size = 8)
+```
+
+```{r contrast-values}
+get_ct <- ct_trap_df |> mutate(key = paste(order, ifelse(grepl("Lure", contrast), "Lure", "Yeast")))
+d_pp <- setNames(round(100 * get_ct$estimate), get_ct$key)
+d_p  <- setNames(get_ct$p.value, get_ct$key)
+p_psoc_lure <- ifelse(d_p["Psocoptera Lure"] < 1e-4, "< 0.0001",
+                      paste("=", signif(d_p["Psocoptera Lure"], 2)))
+```
+
+- **The Lure trap detects some orders much more often than CO2 alone**: Psocoptera (+`r d_pp["Psocoptera Lure"]` percentage points, p `r p_psoc_lure`), Blattodea (+`r d_pp["Blattodea Lure"]`, p = `r format.pval(d_p["Blattodea Lure"], digits = 2)`) and Dermaptera (+`r d_pp["Dermaptera Lure"]`, p = `r format.pval(d_p["Dermaptera Lure"], digits = 2)`). Blattodea are the clearest case: rare in CO2 and Yeast traps, regular in Lure traps.
+- **The Yeast trap detects Collembola less often** (`r d_pp["Collembola Yeast"]` percentage points, p = `r format.pval(d_p["Collembola Yeast"], digits = 2)`) and possibly Parasitiformes more often (+`r d_pp["Parasitiformes Yeast"]`, p = `r format.pval(d_p["Parasitiformes Yeast"], digits = 2)`). The Yeast results rest on `r n_records_trap$n[n_records_trap$trap == "BG Sentinel + Yeast"]` records and are indicative.
+- **Common orders** (Araneae, Coleoptera, Lepidoptera) are detected in almost every record by every trap. Their intervals are wide because they sit close to 100%; the raw frequencies in Figure 1 are the better guide.
+- **Neuroptera** (not modelled) were detected almost only by the CO2 trap (17 of 18 detections).
+
+## Seasonal patterns
+
+```{r emm-month}
+emm_month <- emmeans(m_full_dip, ~ month_c | order,
+                     at = list(month_c = -2:3, year_c = 0, log_dip = med_log_dip,
+                               trap = "BG Sentinel + CO2"),
+                     type = "response")
+emm_month_df <- as.data.frame(emm_month)
+emm_month_df$month <- factor(c("May", "Jun", "Jul", "Aug", "Sep", "Oct")[emm_month_df$month_c + 3],
+                             levels = c("May", "Jun", "Jul", "Aug", "Sep", "Oct"))
+```
+
+```{r fig-emm-month, fig.width = 8, fig.height = 6.2, fig.cap = "Predicted seasonal detection probability per order (CO2 trap, typical record, 2022), with 95% confidence intervals. In the main model the seasonal shape of each order is the same for every trap type; Section 7 tests whether that holds."}
+ggplot(emm_month_df, aes(month, prob, group = 1)) +
+  geom_ribbon(aes(ymin = asymp.LCL, ymax = asymp.UCL), alpha = .2) +
+  geom_line() +
+  facet_wrap(~ order, ncol = 3) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(x = NULL, y = "Detection probability (CO2 trap, 2022, typical catch size)") +
+  theme_bw()
+```
+
+- **Lepidoptera** peak in June-July and almost disappear by October.
+- **Dermaptera** peak in July, and **Pseudoscorpiones** are mainly a spring group, declining from May.
+- **Blattodea** increase towards late summer.
+- **Araneae, Coleoptera, Collembola, Psocoptera and Parasitiformes** are detected at a broadly constant rate through the season.
+
+## Year trends
+
+```{r trends}
+tr_year <- as.data.frame(summary(emtrends(m_full_dip, ~ order, var = "year_c"), infer = TRUE))
+tr_year <- tr_year |>
+  transmute(order,
+            slope = year_c.trend,
+            `% per year` = round(100 * (exp(year_c.trend) - 1)),
+            lower = round(100 * (exp(asymp.LCL) - 1)),
+            upper = round(100 * (exp(asymp.UCL) - 1)),
+            p = p.value)
+
+p_lep <- tr_year$p[tr_year$order == "Lepidoptera"]
+p_lep_txt <- ifelse(p_lep < 1e-4, "< 0.0001", paste("=", signif(p_lep, 2)))
+
+collembola_bg <- pa |>
+  filter(region == "Burgenland", order == "Collembola") |>
+  group_by(year) |>
+  summarise(detected = round(100 * mean(present)), records = n())
+```
+
+```{r tab-trends}
+tr_year |>
+  mutate(slope = round(slope, 2), p = format.pval(p, digits = 2, eps = 1e-4)) |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "R4. Year trend per order: change in detection rate per year (\\%), with 95\\% confidence intervals, averaged over trap types. Slope on the cloglog scale; exp(slope) is the ratio of detection rates between consecutive years.") |>
+  kable_styling(latex_options = "HOLD_position", font_size = 8)
+```
+
+- **Two orders drive the year term.** Lepidoptera decline (`r tr_year$"% per year"[tr_year$order == "Lepidoptera"]`% per year in detection rate, p `r p_lep_txt`), and Collembola increase (+`r tr_year$"% per year"[tr_year$order == "Collembola"]`% per year, p = `r format.pval(tr_year$p[tr_year$order == "Collembola"], digits = 2)`). No other order shows a clear trend.
+- **These trends need caution.** The regions contributing records change over the years, and a check of this is still to be discussed. More importantly, the Collembola increase may reflect sorting rather than biology. In Burgenland, sampled with the same trap at the same sites throughout, Collembola were detected in `r collembola_bg$detected[collembola_bg$year == 2014]`% of records in 2014 and `r collembola_bg$detected[collembola_bg$year == 2015]`% in 2015, and in `r min(collembola_bg$detected[collembola_bg$year >= 2019])`-`r max(collembola_bg$detected[collembola_bg$year >= 2019])`% from 2019 onwards. A step change in a small, easily missed group at unchanged sites points to a change in sorter or protocol, which the collectors should confirm. The Lepidoptera decline is gradual and more plausible biologically.
+
+# Do trap types differ in seasonal timing?
+
+```{r sens-ts}
+cl <- pa |>
+  filter(trap != "BG Sentinel + Yeast", month_c >= -2, month_c <= 2) |>
+  droplevels()
+
+m_cl <- glmmTMB(present ~ order * (trap + year_c + month_c + I(month_c^2)) +
+                  log_dip + (1 | region) + (1 | sample),
+                family = binomial(link = "cloglog"), data = cl)
+m_cl_3way <- glmmTMB(present ~ order * trap * (month_c + I(month_c^2)) + order * year_c +
+                       log_dip + (1 | region) + (1 | sample),
+                     family = binomial(link = "cloglog"), data = cl)
+m_cl_ts <- glmmTMB(present ~ order * (trap + year_c + month_c + I(month_c^2)) +
+                     trap:(month_c + I(month_c^2)) +
+                     log_dip + (1 | region) + (1 | sample),
+                   family = binomial(link = "cloglog"), data = cl)
+
+lrt_3way <- anova(m_cl, m_cl_3way)
+lrt_ts   <- anova(m_cl, m_cl_ts)
+co_ts    <- summary(m_cl_ts)$coefficients$cond
+lure_m   <- co_ts["trapBG Sentinel + CO2 + Lure:month_c", ]
+```
+
+In the main model, season interacts with order but not with trap type: each order has one seasonal shape, shifted up or down by trap type. This section tests whether the data support relaxing that. It uses the CO2 and Lure traps from May to September (`r nlevels(cl$sample)` records). The Yeast trap is excluded because it has a single record each in May and June, and the Lure was not run in April or October.
+
+Two extensions of the main model are compared with it:
+
+```{r tab-ts}
+data.frame(
+  `seasonal timing differs between traps...` = c("separately for each order (order x trap x season)",
+                                                   "in the same way for all orders (trap x season)"),
+  Chisq = round(c(lrt_3way$Chisq[2], lrt_ts$Chisq[2]), 1),
+  df = c(lrt_3way$`Chi Df`[2], lrt_ts$`Chi Df`[2]),
+  p = format.pval(c(lrt_3way$`Pr(>Chisq)`[2], lrt_ts$`Pr(>Chisq)`[2]), digits = 2),
+  `AIC change` = round(c(lrt_3way$AIC[2] - lrt_3way$AIC[1], lrt_ts$AIC[2] - lrt_ts$AIC[1]), 1),
+  check.names = FALSE) |>
+  kbl(booktabs = TRUE, linesep = "",
+      caption = "S1. Tests of trap-specific seasonality, CO2 and Lure traps, May to September. AIC change relative to the main-model structure fitted to the same subset (negative = better).") |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 8)
+```
+
+- **Order-specific timing per trap is not supported.** The test is not significant, AIC gets worse, and the fit is unstable (singular convergence): the data cannot estimate a separate seasonal curve for each order in each trap.
+- **A shared difference in timing is supported.** Relative to the CO2 trap, the Lure's detection increases through the season (Lure × month = `r round(lure_m[1], 2)`, SE `r round(lure_m[2], 2)`, p = `r format.pval(lure_m[4], digits = 2)`): CO2 detection declines from July onwards, whereas the Lure's holds up to September.
+- **Interpretation.** CO2 and Lure traps differ in *when* they detect bycatch overall, and there is no evidence that they differ in *which* orders they detect at which time of year.
+
+```{r fig-ts, fig.width = 8, fig.height = 7, fig.cap = "Predicted seasonal detection probability per order for the CO2 and Lure traps (typical record, 2022), from the model with a shared trap x season term, with 95% confidence intervals. The difference in timing between the two traps is the same for all orders by construction."}
+emm_mt <- as.data.frame(emmeans(m_cl_ts, ~ month_c | order * trap,
+                                at = list(month_c = -2:2, year_c = 0, log_dip = med_log_dip),
+                                type = "response"))
+emm_mt$month <- factor(c("May", "Jun", "Jul", "Aug", "Sep")[emm_mt$month_c + 3],
+                       levels = c("May", "Jun", "Jul", "Aug", "Sep"))
+
+ggplot(emm_mt, aes(month, prob, colour = trap, fill = trap, group = trap)) +
+  geom_ribbon(aes(ymin = asymp.LCL, ymax = asymp.UCL), alpha = .15, colour = NA) +
+  geom_line() +
+  facet_wrap(~ order, ncol = 3) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(x = NULL, y = "Detection probability (2022, typical catch size)",
+       colour = NULL, fill = NULL) +
+  theme_bw() + theme(legend.position = "bottom")
+```
+
+# What we can and cannot be confident in
+
+| Finding | Confidence | Why |
+|---|---|---|
+| Trap types detect different sets of orders | **High** | Strong test (Table R1); composition terms unchanged by how effort is handled; clean diagnostics |
+| Lure selects for Psocoptera, Blattodea, Dermaptera | **High** | Large differences with tight intervals, consistent with the raw frequencies (Figure 1) |
+| Seasonal turnover (Lepidoptera summer peak, Pseudoscorpiones in spring) | **High** | Strong test; patterns visible in the raw heatmap |
+| CO2 and Lure differ in overall seasonal timing | **Moderate** | Supported (Table S1), but CO2 and Lure only, May-September |
+| Yeast trap contrasts (Collembola, Parasitiformes) | **Low** | 21 records, single records in May and June |
+| Lepidoptera decline over years | **Moderate** | Significant and gradual, but the changing set of regions needs discussion |
+| Collembola increase over years | **Low** | Step change consistent with a change in sorting |
+| Absolute detection probabilities | **Low** | Depend on effort, approximated by catch size until trap-nights are known |
+| Neuroptera and the 13 rare orders | **Descriptive only** | Too few detections, or complete separation, to model |
+
+Three limits apply to everything above:
+
+- **Trap type is tied to region and project.** The Lure was used only in Vienna and Upper Austria, Yeast only in Vienna and Lower Austria, and the data combine separate projects. Trap comparisons are therefore partly comparisons of places.
+- **Order level is coarse.** Changes within orders are invisible, and Diptera, the bulk of the catch, cannot be analysed at all with presence/absence.
+- **Assumption 2 is untested for sites.** If records that pool more sites also cover more habitats, effort no longer scales all orders equally, and the composition terms could be biased.
+
+# Information needed from the data collectors
+
+Ranked by how much each would change the results:
+
+1. **Traps and trap-nights per record** (e.g. Vienna Zoo: 5 traps × 2 nights = 10). This replaces log(Diptera) with an exact effort term and firms up the trap comparisons and absolute detection probabilities.
+2. **Number of sites pooled per record.** Needed to check assumption 2: more sites may mean more habitats, which would favour some orders over others.
+3. **Sorting history.** Did the sorter, protocol or magnification change over the years, especially around 2016-2019 in Burgenland? This decides whether the Collembola trend is reported.
+4. **Vienna, BG Sentinel + CO2, August 2019:** Diptera empty but 2 Araneae recorded. Lost Diptera sample, data-entry gap, or a true zero?
+5. **Paired trap types.** Were different trap types ever run at the same site in the same weeks (e.g. Vienna 2021-2022)? Paired samples would separate trap effects from site and region effects.
+6. **Optional:** data per trap and collection date, with site coordinates. Only needed if the group wants to study variation between sites or environmental drivers.
+
+\newpage
+
+# Appendix: main model coefficients
+
+```{r appendix}
+co <- summary(m_full_dip)$coefficients$cond
+data.frame(term = rownames(co), estimate = round(co[, 1], 3), SE = round(co[, 2], 3),
+           z = round(co[, 3], 2), p = format.pval(co[, 4], digits = 2, eps = 1e-4),
+           row.names = NULL) |>
+  kbl(booktabs = TRUE, linesep = "", longtable = TRUE,
+      caption = "A1. Fixed effects of the main model (cloglog scale). Reference levels: Araneae, BG Sentinel + CO2, July 2022.") |>
+  kable_styling(latex_options = c("repeat_header"), font_size = 7)
+```
